@@ -8,6 +8,29 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <array>
+
+namespace
+{
+const juce::Identifier abSnapshotsStateId { "ABSnapshots" };
+const juce::Identifier snapshotStateId { "Snapshot" };
+const juce::Identifier snapshotSlotPropertyId { "slot" };
+const juce::Identifier activeSnapshotPropertyId { "activeSlot" };
+
+juce::String snapshotSlotToString (GlassclipAudioProcessor::SnapshotSlot slot)
+{
+    return slot == GlassclipAudioProcessor::SnapshotSlot::A ? "A" : "B";
+}
+
+constexpr std::array<const char*, 5> snapshotParameterIds
+{
+    GlassClipParameters::driveId,
+    GlassClipParameters::ceilingId,
+    GlassClipParameters::mixId,
+    GlassClipParameters::outputId,
+    GlassClipParameters::oversamplingId
+};
+} // namespace
 
 //==============================================================================
 GlassclipAudioProcessor::GlassclipAudioProcessor()
@@ -32,6 +55,8 @@ GlassclipAudioProcessor::GlassclipAudioProcessor()
         parameters.getRawParameterValue (GlassClipParameters::outputId),
         parameters.getRawParameterValue (GlassClipParameters::oversamplingId)
     });
+
+    initialiseABSnapshots();
 }
 
 GlassclipAudioProcessor::~GlassclipAudioProcessor()
@@ -186,6 +211,11 @@ juce::AudioProcessorEditor* GlassclipAudioProcessor::createEditor()
 //==============================================================================
 void GlassclipAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
+    storeCurrentParametersToActiveSnapshot();
+    getOrCreateABSnapshotsState().setProperty (activeSnapshotPropertyId,
+                                               static_cast<int> (activeSnapshotSlot),
+                                               nullptr);
+
     const auto state = parameters.copyState();
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     copyXmlToBinary (*xml, destData);
@@ -202,6 +232,7 @@ void GlassclipAudioProcessor::setStateInformation (const void* data, int sizeInB
         return;
 
     parameters.replaceState (newState);
+    initialiseABSnapshots();
     clipperDSP.reset();
 
     const auto mode = clipperDSP.getRequestedOversamplingMode();
@@ -228,6 +259,31 @@ float GlassclipAudioProcessor::getInputPeak (int channel) const noexcept
 float GlassclipAudioProcessor::getOutputPeak (int channel) const noexcept
 {
     return clipperDSP.getOutputPeak (channel);
+}
+
+void GlassclipAudioProcessor::switchToSnapshotA()
+{
+    switchToSnapshot (SnapshotSlot::A);
+}
+
+void GlassclipAudioProcessor::switchToSnapshotB()
+{
+    switchToSnapshot (SnapshotSlot::B);
+}
+
+void GlassclipAudioProcessor::copySnapshotAToB()
+{
+    copySnapshot (SnapshotSlot::A, SnapshotSlot::B);
+}
+
+void GlassclipAudioProcessor::copySnapshotBToA()
+{
+    copySnapshot (SnapshotSlot::B, SnapshotSlot::A);
+}
+
+bool GlassclipAudioProcessor::isSnapshotAActive() const noexcept
+{
+    return activeSnapshotSlot == SnapshotSlot::A;
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout GlassclipAudioProcessor::createParameterLayout()
@@ -266,6 +322,145 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlassclipAudioProcessor::cre
         0));
 
     return { params.begin(), params.end() };
+}
+
+GlassclipAudioProcessor::SnapshotSlot GlassclipAudioProcessor::snapshotSlotFromInt (int slotValue) noexcept
+{
+    return slotValue == static_cast<int> (SnapshotSlot::B) ? SnapshotSlot::B : SnapshotSlot::A;
+}
+
+void GlassclipAudioProcessor::initialiseABSnapshots()
+{
+    auto snapshotsState = getOrCreateABSnapshotsState();
+
+    auto snapshotA = getOrCreateSnapshotNode (SnapshotSlot::A);
+    auto snapshotB = getOrCreateSnapshotNode (SnapshotSlot::B);
+
+    if (snapshotA.getNumProperties() <= 1)
+        storeCurrentParametersToSnapshotNode (snapshotA);
+
+    if (snapshotB.getNumProperties() <= 1)
+        storeCurrentParametersToSnapshotNode (snapshotB);
+
+    activeSnapshotSlot = snapshotSlotFromInt (static_cast<int> (
+        snapshotsState.getProperty (activeSnapshotPropertyId, static_cast<int> (SnapshotSlot::A))));
+}
+
+void GlassclipAudioProcessor::switchToSnapshot (SnapshotSlot targetSlot)
+{
+    if (targetSlot == activeSnapshotSlot)
+        return;
+
+    auto snapshotsState = getOrCreateABSnapshotsState();
+    auto currentSnapshot = getOrCreateSnapshotNode (activeSnapshotSlot);
+    storeCurrentParametersToSnapshotNode (currentSnapshot);
+
+    auto targetSnapshot = getOrCreateSnapshotNode (targetSlot);
+    applySnapshotNodeToParameters (targetSnapshot);
+
+    activeSnapshotSlot = targetSlot;
+    snapshotsState.setProperty (activeSnapshotPropertyId, static_cast<int> (targetSlot), nullptr);
+}
+
+void GlassclipAudioProcessor::copySnapshot (SnapshotSlot sourceSlot, SnapshotSlot targetSlot)
+{
+    auto sourceNode = getOrCreateSnapshotNode (sourceSlot);
+    auto targetNode = getOrCreateSnapshotNode (targetSlot);
+
+    if (sourceSlot == activeSnapshotSlot)
+        storeCurrentParametersToSnapshotNode (sourceNode);
+
+    for (const auto* parameterId : snapshotParameterIds)
+        targetNode.setProperty (parameterId, sourceNode.getProperty (parameterId), nullptr);
+
+    if (targetSlot == activeSnapshotSlot)
+        applySnapshotNodeToParameters (targetNode);
+}
+
+juce::ValueTree GlassclipAudioProcessor::getOrCreateABSnapshotsState()
+{
+    auto snapshotsState = parameters.state.getChildWithName (abSnapshotsStateId);
+    if (! snapshotsState.isValid())
+    {
+        snapshotsState = juce::ValueTree (abSnapshotsStateId);
+        parameters.state.appendChild (snapshotsState, nullptr);
+    }
+
+    if (! snapshotsState.hasProperty (activeSnapshotPropertyId))
+    {
+        snapshotsState.setProperty (activeSnapshotPropertyId,
+                                    static_cast<int> (SnapshotSlot::A),
+                                    nullptr);
+    }
+
+    return snapshotsState;
+}
+
+juce::ValueTree GlassclipAudioProcessor::getOrCreateSnapshotNode (SnapshotSlot slot)
+{
+    auto snapshotsState = getOrCreateABSnapshotsState();
+    const auto slotAsString = snapshotSlotToString (slot);
+
+    for (int i = 0; i < snapshotsState.getNumChildren(); ++i)
+    {
+        auto child = snapshotsState.getChild (i);
+        if (child.hasType (snapshotStateId) && child.getProperty (snapshotSlotPropertyId).toString() == slotAsString)
+            return child;
+    }
+
+    auto newSnapshot = juce::ValueTree (snapshotStateId);
+    newSnapshot.setProperty (snapshotSlotPropertyId, slotAsString, nullptr);
+    snapshotsState.appendChild (newSnapshot, nullptr);
+    return newSnapshot;
+}
+
+void GlassclipAudioProcessor::storeCurrentParametersToSnapshotNode (juce::ValueTree snapshotNode)
+{
+    if (! snapshotNode.isValid())
+        return;
+
+    for (const auto* parameterId : snapshotParameterIds)
+        snapshotNode.setProperty (parameterId, getCurrentParameterPlainValue (parameterId), nullptr);
+}
+
+void GlassclipAudioProcessor::storeCurrentParametersToActiveSnapshot()
+{
+    auto activeSnapshotNode = getOrCreateSnapshotNode (activeSnapshotSlot);
+    storeCurrentParametersToSnapshotNode (activeSnapshotNode);
+}
+
+void GlassclipAudioProcessor::applySnapshotNodeToParameters (const juce::ValueTree& snapshotNode)
+{
+    if (! snapshotNode.isValid())
+        return;
+
+    for (const auto* parameterId : snapshotParameterIds)
+    {
+        if (! snapshotNode.hasProperty (parameterId))
+            continue;
+
+        const auto value = static_cast<float> (snapshotNode.getProperty (parameterId));
+        setParameterValueById (parameterId, value);
+    }
+}
+
+void GlassclipAudioProcessor::setParameterValueById (const juce::String& parameterId, float plainValue)
+{
+    if (auto* parameter = parameters.getParameter (parameterId))
+    {
+        const auto normalised = parameter->convertTo0to1 (plainValue);
+        parameter->beginChangeGesture();
+        parameter->setValueNotifyingHost (normalised);
+        parameter->endChangeGesture();
+    }
+}
+
+float GlassclipAudioProcessor::getCurrentParameterPlainValue (const juce::String& parameterId) const
+{
+    if (auto* parameter = parameters.getParameter (parameterId))
+        return parameter->convertFrom0to1 (parameter->getValue());
+
+    return 0.0f;
 }
 
 //==============================================================================

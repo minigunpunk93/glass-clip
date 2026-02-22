@@ -26,6 +26,12 @@ inline constexpr auto oversamplingId = "oversampling";
 class GlassclipAudioProcessor  : public juce::AudioProcessor
 {
 public:
+    enum class SnapshotSlot
+    {
+        A = 0,
+        B = 1
+    };
+
     //==============================================================================
     GlassclipAudioProcessor();
     ~GlassclipAudioProcessor() override;
@@ -67,14 +73,33 @@ public:
     bool consumeClipFlag() noexcept;
     float getInputPeak (int channel) const noexcept;
     float getOutputPeak (int channel) const noexcept;
+    void switchToSnapshotA();
+    void switchToSnapshotB();
+    void copySnapshotAToB();
+    void copySnapshotBToA();
+    bool isSnapshotAActive() const noexcept;
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
+    static SnapshotSlot snapshotSlotFromInt (int slotValue) noexcept;
+
+    void initialiseABSnapshots();
+    void switchToSnapshot (SnapshotSlot targetSlot);
+    void copySnapshot (SnapshotSlot sourceSlot, SnapshotSlot targetSlot);
+
+    juce::ValueTree getOrCreateABSnapshotsState();
+    juce::ValueTree getOrCreateSnapshotNode (SnapshotSlot slot);
+    void storeCurrentParametersToSnapshotNode (juce::ValueTree snapshotNode);
+    void storeCurrentParametersToActiveSnapshot();
+    void applySnapshotNodeToParameters (const juce::ValueTree& snapshotNode);
+    void setParameterValueById (const juce::String& parameterId, float plainValue);
+    float getCurrentParameterPlainValue (const juce::String& parameterId) const;
 
     juce::AudioProcessorValueTreeState parameters;
     ClipperDSP clipperDSP;
     int activeOversamplingChoice = 0;
     int activeLatencySamples = 0;
+    SnapshotSlot activeSnapshotSlot = SnapshotSlot::A;
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlassclipAudioProcessor)
