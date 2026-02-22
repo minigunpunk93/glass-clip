@@ -9,9 +9,19 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
+#include <cmath>
+
 namespace
 {
 constexpr int clipLedLatchMs = 300;
+constexpr float meterDecayPerTimerTick = 0.03f;
+
+float gainToMeterNormalised (float gain) noexcept
+{
+    const auto safeGain = juce::jmax (gain, 1.0e-6f);
+    const auto dB = juce::Decibels::gainToDecibels (safeGain, -60.0f);
+    return juce::jlimit (0.0f, 1.0f, (dB + 60.0f) / 60.0f);
+}
 } // namespace
 
 //==============================================================================
@@ -22,14 +32,25 @@ GlassclipAudioProcessorEditor::GlassclipAudioProcessorEditor (GlassclipAudioProc
     setupKnob (ceilingSlider, ceilingLabel, "Ceiling");
     setupKnob (mixSlider, mixLabel, "Mix");
     setupKnob (outputSlider, outputLabel, "Output");
+    setupChoice (oversamplingBox, oversamplingLabel, "Oversampling");
 
     auto& apvts = audioProcessor.getAPVTS();
+    if (auto* oversamplingParameter = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter (GlassClipParameters::oversamplingId)))
+    {
+        for (int i = 0; i < oversamplingParameter->choices.size(); ++i)
+            oversamplingBox.addItem (oversamplingParameter->choices[i], i + 1);
+    }
+
+    if (oversamplingBox.getNumItems() == 0)
+        oversamplingBox.addItemList (juce::StringArray { "Off", "2x", "4x" }, 1);
+
     driveAttachment = std::make_unique<SliderAttachment> (apvts, GlassClipParameters::driveId, driveSlider);
     ceilingAttachment = std::make_unique<SliderAttachment> (apvts, GlassClipParameters::ceilingId, ceilingSlider);
     mixAttachment = std::make_unique<SliderAttachment> (apvts, GlassClipParameters::mixId, mixSlider);
     outputAttachment = std::make_unique<SliderAttachment> (apvts, GlassClipParameters::outputId, outputSlider);
+    oversamplingAttachment = std::make_unique<ComboBoxAttachment> (apvts, GlassClipParameters::oversamplingId, oversamplingBox);
 
-    setSize (520, 220);
+    setSize (640, 250);
     startTimerHz (30);
 }
 
@@ -46,7 +67,7 @@ void GlassclipAudioProcessorEditor::paint (juce::Graphics& g)
     auto topBar = getLocalBounds().removeFromTop (40).reduced (16, 8);
     g.setColour (juce::Colours::whitesmoke);
     g.setFont (juce::FontOptions (18.0f));
-    g.drawText ("GlassClip", topBar.removeFromLeft (160), juce::Justification::centredLeft);
+    g.drawText ("GlassClip", topBar.removeFromLeft (140), juce::Justification::centredLeft);
 
     g.setFont (juce::FontOptions (13.0f));
     g.setColour (juce::Colours::silver);
@@ -56,15 +77,63 @@ void GlassclipAudioProcessorEditor::paint (juce::Graphics& g)
     g.fillEllipse (clipLedBounds.toFloat());
     g.setColour (juce::Colour::fromRGB (30, 30, 30));
     g.drawEllipse (clipLedBounds.toFloat(), 1.0f);
+
+    auto drawMeterGroup = [&] (juce::Rectangle<int> bounds,
+                               const std::array<float, 2>& levels,
+                               const juce::String& title,
+                               juce::Colour activeColour)
+    {
+        g.setColour (juce::Colours::silver);
+        g.setFont (juce::FontOptions (12.0f));
+        g.drawText (title, bounds.removeFromTop (16), juce::Justification::centredLeft);
+
+        g.setColour (juce::Colour::fromRGB (28, 30, 34));
+        g.fillRoundedRectangle (bounds.toFloat(), 3.0f);
+
+        auto bars = bounds.reduced (4, 3);
+        const auto gap = 6;
+        const auto barWidth = (bars.getWidth() - gap) / 2;
+
+        for (int channel = 0; channel < 2; ++channel)
+        {
+            auto channelBar = bars.removeFromLeft (barWidth);
+            if (channel == 0)
+                bars.removeFromLeft (gap);
+
+            g.setColour (juce::Colour::fromRGB (40, 42, 48));
+            g.fillRect (channelBar);
+
+            const auto level = gainToMeterNormalised (levels[static_cast<size_t> (channel)]);
+            const auto filledHeight = static_cast<int> (std::round (level * static_cast<float> (channelBar.getHeight())));
+            auto fill = channelBar.withTop (channelBar.getBottom() - filledHeight);
+
+            g.setColour (activeColour);
+            g.fillRect (fill);
+        }
+    };
+
+    drawMeterGroup (inputMeterBounds, displayedInputPeaks, "In", juce::Colour::fromRGB (110, 190, 255));
+    drawMeterGroup (outputMeterBounds, displayedOutputPeaks, "Out", juce::Colour::fromRGB (255, 164, 102));
 }
 
 void GlassclipAudioProcessorEditor::resized()
 {
     auto bounds = getLocalBounds().reduced (16);
-    auto topRow = bounds.removeFromTop (32);
-    clipLedBounds = topRow.removeFromRight (16).withSizeKeepingCentre (12, 12);
+    auto topRow = bounds.removeFromTop (34);
 
-    auto controls = bounds.reduced (2);
+    auto topControls = topRow;
+    topControls.removeFromLeft (160);
+    oversamplingLabel.setBounds (topControls.removeFromLeft (95));
+    oversamplingBox.setBounds (topControls.removeFromLeft (80));
+    clipLedBounds = topControls.removeFromRight (16).withSizeKeepingCentre (12, 12);
+
+    auto body = bounds.reduced (2);
+    auto meters = body.removeFromRight (120);
+    inputMeterBounds = meters.removeFromTop ((meters.getHeight() - 8) / 2);
+    meters.removeFromTop (8);
+    outputMeterBounds = meters;
+
+    auto controls = body;
     const auto gap = 10;
     const auto controlWidth = (controls.getWidth() - (gap * 3)) / 4;
 
@@ -94,6 +163,30 @@ void GlassclipAudioProcessorEditor::timerCallback()
     if (audioProcessor.consumeClipFlag())
         clipLedHoldUntilMs = juce::Time::getMillisecondCounter() + clipLedLatchMs;
 
+    bool meterChanged = false;
+    for (int channel = 0; channel < 2; ++channel)
+    {
+        const auto inputTarget = audioProcessor.getInputPeak (channel);
+        const auto outputTarget = audioProcessor.getOutputPeak (channel);
+
+        auto& inputDisplay = displayedInputPeaks[static_cast<size_t> (channel)];
+        auto& outputDisplay = displayedOutputPeaks[static_cast<size_t> (channel)];
+
+        const auto nextInput = (inputTarget > inputDisplay)
+                                 ? inputTarget
+                                 : juce::jmax (0.0f, inputDisplay - meterDecayPerTimerTick);
+        const auto nextOutput = (outputTarget > outputDisplay)
+                                  ? outputTarget
+                                  : juce::jmax (0.0f, outputDisplay - meterDecayPerTimerTick);
+
+        meterChanged = meterChanged
+                        || (std::abs (nextInput - inputDisplay) > 1.0e-4f)
+                        || (std::abs (nextOutput - outputDisplay) > 1.0e-4f);
+
+        inputDisplay = nextInput;
+        outputDisplay = nextOutput;
+    }
+
     const auto now = juce::Time::getMillisecondCounter();
     const auto shouldBeOn = now < clipLedHoldUntilMs;
 
@@ -102,6 +195,9 @@ void GlassclipAudioProcessorEditor::timerCallback()
         clipLedOn = shouldBeOn;
         repaint (clipLedBounds.expanded (2));
     }
+
+    if (meterChanged)
+        repaint (inputMeterBounds.getUnion (outputMeterBounds).expanded (2));
 }
 
 void GlassclipAudioProcessorEditor::setupKnob (juce::Slider& slider, juce::Label& label, const juce::String& text)
@@ -117,6 +213,20 @@ void GlassclipAudioProcessorEditor::setupKnob (juce::Slider& slider, juce::Label
 
     label.setText (text, juce::dontSendNotification);
     label.setJustificationType (juce::Justification::centred);
+    label.setColour (juce::Label::textColourId, juce::Colours::gainsboro);
+    addAndMakeVisible (label);
+}
+
+void GlassclipAudioProcessorEditor::setupChoice (juce::ComboBox& box, juce::Label& label, const juce::String& text)
+{
+    box.setJustificationType (juce::Justification::centred);
+    box.setColour (juce::ComboBox::backgroundColourId, juce::Colour::fromRGB (22, 24, 28));
+    box.setColour (juce::ComboBox::textColourId, juce::Colours::whitesmoke);
+    box.setColour (juce::ComboBox::outlineColourId, juce::Colour::fromRGB (48, 49, 56));
+    addAndMakeVisible (box);
+
+    label.setText (text, juce::dontSendNotification);
+    label.setJustificationType (juce::Justification::centredLeft);
     label.setColour (juce::Label::textColourId, juce::Colours::gainsboro);
     addAndMakeVisible (label);
 }

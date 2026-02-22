@@ -29,7 +29,8 @@ GlassclipAudioProcessor::GlassclipAudioProcessor()
         parameters.getRawParameterValue (GlassClipParameters::driveId),
         parameters.getRawParameterValue (GlassClipParameters::ceilingId),
         parameters.getRawParameterValue (GlassClipParameters::mixId),
-        parameters.getRawParameterValue (GlassClipParameters::outputId)
+        parameters.getRawParameterValue (GlassClipParameters::outputId),
+        parameters.getRawParameterValue (GlassClipParameters::oversamplingId)
     });
 }
 
@@ -104,6 +105,11 @@ void GlassclipAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBl
 {
     const auto numChannels = juce::jmax (getTotalNumInputChannels(), getTotalNumOutputChannels());
     clipperDSP.prepare (sampleRate, samplesPerBlock, numChannels);
+
+    const auto mode = clipperDSP.getRequestedOversamplingMode();
+    activeOversamplingChoice = static_cast<int> (mode);
+    activeLatencySamples = clipperDSP.getLatencySamplesForMode (mode);
+    setLatencySamples (activeLatencySamples);
 }
 
 void GlassclipAudioProcessor::releaseResources()
@@ -148,6 +154,21 @@ void GlassclipAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, ju
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
         buffer.clear (i, 0, buffer.getNumSamples());
 
+    const auto requestedMode = clipperDSP.getRequestedOversamplingMode();
+    const auto requestedChoice = static_cast<int> (requestedMode);
+    if (requestedChoice != activeOversamplingChoice)
+    {
+        const auto requestedLatency = clipperDSP.getLatencySamplesForMode (requestedMode);
+
+        if (requestedLatency != activeLatencySamples)
+        {
+            setLatencySamples (requestedLatency);
+            activeLatencySamples = requestedLatency;
+        }
+
+        activeOversamplingChoice = requestedChoice;
+    }
+
     clipperDSP.process (buffer);
 }
 
@@ -182,6 +203,11 @@ void GlassclipAudioProcessor::setStateInformation (const void* data, int sizeInB
 
     parameters.replaceState (newState);
     clipperDSP.reset();
+
+    const auto mode = clipperDSP.getRequestedOversamplingMode();
+    activeOversamplingChoice = static_cast<int> (mode);
+    activeLatencySamples = clipperDSP.getLatencySamplesForMode (mode);
+    setLatencySamples (activeLatencySamples);
 }
 
 juce::AudioProcessorValueTreeState& GlassclipAudioProcessor::getAPVTS() noexcept
@@ -194,10 +220,20 @@ bool GlassclipAudioProcessor::consumeClipFlag() noexcept
     return clipperDSP.readAndClearClipFlag();
 }
 
+float GlassclipAudioProcessor::getInputPeak (int channel) const noexcept
+{
+    return clipperDSP.getInputPeak (channel);
+}
+
+float GlassclipAudioProcessor::getOutputPeak (int channel) const noexcept
+{
+    return clipperDSP.getOutputPeak (channel);
+}
+
 juce::AudioProcessorValueTreeState::ParameterLayout GlassclipAudioProcessor::createParameterLayout()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
-    params.reserve (4);
+    params.reserve (5);
 
     params.push_back (std::make_unique<juce::AudioParameterFloat> (
         GlassClipParameters::driveId,
@@ -222,6 +258,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout GlassclipAudioProcessor::cre
         "Output",
         juce::NormalisableRange<float> (-12.0f, 12.0f, 0.01f),
         0.0f));
+
+    params.push_back (std::make_unique<juce::AudioParameterChoice> (
+        GlassClipParameters::oversamplingId,
+        "Oversampling",
+        juce::StringArray { "Off", "2x", "4x" },
+        0));
 
     return { params.begin(), params.end() };
 }

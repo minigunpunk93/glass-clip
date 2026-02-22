@@ -17,6 +17,7 @@ inline constexpr auto driveId = "drive";
 inline constexpr auto ceilingId = "ceiling";
 inline constexpr auto mixId = "mix";
 inline constexpr auto outputId = "output";
+inline constexpr auto oversamplingId = "oversampling";
 } // namespace GlassClipParameters
 
 //==============================================================================
@@ -64,12 +65,16 @@ public:
 
     juce::AudioProcessorValueTreeState& getAPVTS() noexcept;
     bool consumeClipFlag() noexcept;
+    float getInputPeak (int channel) const noexcept;
+    float getOutputPeak (int channel) const noexcept;
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
     juce::AudioProcessorValueTreeState parameters;
     ClipperDSP clipperDSP;
+    int activeOversamplingChoice = 0;
+    int activeLatencySamples = 0;
 
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (GlassclipAudioProcessor)
